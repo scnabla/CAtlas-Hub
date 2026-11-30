@@ -694,6 +694,23 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     }
   });
 
+  test('已删除文件的延迟文档事件不能恢复旧标记', async () => {
+    const api = await getApi();
+    const scanner = new TodoScanner(new TodoIndex(), api.output);
+    const uri = vscode.Uri.joinPath(currentWorkspaceUri(), `deleted-${randomUUID()}.c`);
+    try {
+      await vscode.workspace.fs.writeFile(uri, Buffer.from('// TODO(scnable-test): before'));
+      const document = await vscode.workspace.openTextDocument(uri);
+      await scanner.scanUri(uri);
+      assert.equal(scanner.index.get(uri.toString())?.matches[0]?.text, 'before');
+      await vscode.workspace.fs.delete(uri);
+      await scanner.scanUri(uri, document);
+      assert.equal(scanner.index.get(uri.toString()), undefined);
+    } finally {
+      await vscode.workspace.fs.delete(uri).then(undefined, () => undefined);
+    }
+  });
+
   test('INT-230 未打开的非 UTF-8 源文件仍能进入个人标记索引', async () => {
     const api = await getApi();
     const scheme = 'todo-gbk-test';

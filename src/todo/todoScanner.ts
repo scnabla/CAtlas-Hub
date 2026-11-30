@@ -417,9 +417,10 @@ export class TodoScanner {
     this.invalidateUri(uri);
     const settings = getTodoSettings();
     const workspace = vscode.workspace.getWorkspaceFolder(uri);
-    const openDocument = live ?? (this.isOpenTextDocumentUri(uri)
-      ? vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString())
-      : undefined);
+    const editing = live?.isDirty && vscode.window.visibleTextEditors.some(editor => editor.document === live);
+    const openDocument = editing || this.isOpenTextDocumentUri(uri)
+      ? live ?? vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString())
+      : undefined;
     if ((this.scope && !this.scope.includes(uri)) || !this.accepts(uri, openDocument?.languageId)) {
       return stillRelevant() && this.index.removeAtRevision(uri.toString(), scanRevision);
     }
@@ -442,6 +443,9 @@ export class TodoScanner {
       this.index.limitResults(settings.ownerIdentities);
       return changed;
     } catch (error) {
+      if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') {
+        return stillRelevant() && this.index.removeAtRevision(uri.toString(), scanRevision);
+      }
       this.output.appendLine(`TODO 增量扫描跳过 ${uri.path.split('/').pop() ?? '未知文件'}：${error instanceof Error ? error.name : '读取失败'}`);
       return false;
     }
