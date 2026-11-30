@@ -2,7 +2,7 @@
   "name": "catlas-hub-tools",
   "displayName": "CAtlas Hub",
   "description": "增强 VS Code 的项目切换、代码浏览、标签组织和便携开发设置。",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "scnabla",
   "license": "MIT",
   "icon": "media/catlas-hub.png",
@@ -363,6 +363,21 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "projectManager.todo.addToIndexScope",
+        "title": "加入 TODO 索引范围",
+        "category": "CAtlas Hub"
+      },
+      {
+        "command": "projectManager.todo.removeFromIndexScope",
+        "title": "移出 TODO 索引范围",
+        "category": "CAtlas Hub"
+      },
+      {
+        "command": "projectManager.todo.indexFolder",
+        "title": "索引此文件夹中的已有 TODO",
+        "category": "CAtlas Hub"
+      },
+      {
         "command": "projectManager.todo.selectScope",
         "title": "选择代码 TODO 扫描范围",
         "category": "CAtlas Hub",
@@ -458,6 +473,21 @@
     ],
     "menus": {
       "explorer/context": [
+        {
+          "command": "projectManager.todo.addToIndexScope",
+          "when": "(resourceScheme == file || resourceScheme == vscode-remote) && resourceSet",
+          "group": "7_configure@23"
+        },
+        {
+          "command": "projectManager.todo.removeFromIndexScope",
+          "when": "(resourceScheme == file || resourceScheme == vscode-remote) && resourceSet",
+          "group": "7_configure@24"
+        },
+        {
+          "command": "projectManager.todo.indexFolder",
+          "when": "(resourceScheme == file || resourceScheme == vscode-remote) && resourceSet && explorerResourceIsFolder && !listMultiSelection",
+          "group": "7_configure@25"
+        },
         {
           "command": "projectManager.excludeResources",
           "when": "resourceScheme == file || resourceScheme == vscode-remote",
@@ -672,6 +702,18 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "projectManager.todo.addToIndexScope",
+          "when": "false"
+        },
+        {
+          "command": "projectManager.todo.removeFromIndexScope",
+          "when": "false"
+        },
+        {
+          "command": "projectManager.todo.indexFolder",
+          "when": "false"
+        },
         {
           "command": "projectManager.openProject",
           "when": "false"

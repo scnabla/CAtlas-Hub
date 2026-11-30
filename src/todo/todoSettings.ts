@@ -118,6 +118,6 @@ export function createTodoParseOptions(languageId: string | undefined, settings 
   };
 }
 
-export function createTodoParseOptionsForPath(path: string, settings = getTodoSettings()): TodoParseOptions | undefined {
-  return createTodoParseOptions(inferTodoLanguageId(path), settings);
+export function createTodoParseOptionsForPath(path: string, settings = getTodoSettings(), languageId?: string): TodoParseOptions | undefined {
+  return createTodoParseOptions(inferTodoLanguageId(path, languageId), settings);
 }

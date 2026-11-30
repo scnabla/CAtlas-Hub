@@ -1,3 +1,7 @@
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 /**
  * 按文件键合并待执行增量更新，分批且限制并发，避免文件监听事件连续触发大量读取。
  * 尚未执行的同键任务以后一次为准；处理期间的新事件仍需留给后续批次，不能在完成时顺手清掉。
@@ -18,9 +22,45 @@ interface PendingUpdate<T> {
   readonly sequence: number;
 }
 
-/** 合并同一资源的重复事件，并以有界批次在后台处理。 */
-export class TodoUpdateQueue<T> {
+const MAX_PENDING = 512;
+
+/** 只在事件积压时写临时分页。用连续页号定位，内存无需保存溢出路径清单。 */
+class OverflowPages<T> {
+  private directory: string | undefined;
+  private readPage = 0;
+  private writePage = 0;
+
+  get hasPages(): boolean { return this.readPage < this.writePage; }
+
+  append(items: PendingUpdate<T>[]): void {
+    this.directory ??= mkdtempSync(join(tmpdir(), 'catlas-todo-'));
+    const file = join(this.directory, String(this.writePage));
+    writeFileSync(file, JSON.stringify(items.sort((a, b) => b.priority - a.priority || a.sequence - b.sequence)), { mode: 0o600 });
+    this.writePage++;
+  }
+
+  take(): PendingUpdate<T>[] {
+    const file = join(this.directory!, String(this.readPage));
+    const items: PendingUpdate<T>[] = JSON.parse(readFileSync(file, 'utf8'));
+    unlinkSync(file);
+    this.readPage++;
+    return items;
+  }
+
+  dispose(): void {
+    if (!this.directory) return;
+    rmSync(this.directory, { recursive: true, force: true });
+    this.directory = undefined;
+    this.readPage = this.writePage = 0;
+  }
+}
+
+/** 内存保留当前接收页和正在处理的页，每页最多 512 条。 */
+export class TodoUpdateQueue<T extends boolean | string> {
   private readonly pending = new Map<string, PendingUpdate<T>>();
+  private readonly overflow = new OverflowPages<T>();
+  private reading: PendingUpdate<T>[] = [];
+  private storageErrorReported = false;
   private readonly idleResolvers = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private processing = false;
@@ -34,12 +74,31 @@ export class TodoUpdateQueue<T> {
 
   public enqueue(key: string, value: T, priority = 0): void {
     if (this.disposed) return;
+    if (this.pending.size >= MAX_PENDING && !this.pending.has(key)) {
+      try {
+        this.overflow.append([...this.pending.values()]);
+      } catch (error) {
+        this.reportStorageError(key, error);
+        return;
+      }
+      this.pending.clear();
+    }
     this.pending.set(key, { key, value, priority, sequence: ++this.sequence });
     this.schedule(priority > 0 ? 0 : this.options.delayMs ?? 120);
   }
 
+  private get hasWork(): boolean {
+    return this.pending.size > 0 || this.reading.length > 0 || this.overflow.hasPages;
+  }
+
+  private reportStorageError(key: string, error: unknown): void {
+    if (this.storageErrorReported) return;
+    this.storageErrorReported = true;
+    this.options.onError?.(key, error);
+  }
+
   public async whenIdle(): Promise<void> {
-    if (!this.processing && this.timer === undefined && this.pending.size === 0) return;
+    if (!this.processing && this.timer === undefined && !this.hasWork) return;
     await new Promise<void>((resolve) => this.idleResolvers.add(resolve));
   }
 
@@ -48,6 +107,8 @@ export class TodoUpdateQueue<T> {
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
     this.pending.clear();
+    this.reading = [];
+    this.overflow.dispose();
     this.resolveIdle();
   }
 
@@ -62,15 +123,24 @@ export class TodoUpdateQueue<T> {
   private async drain(): Promise<void> {
     if (this.processing || this.disposed) return;
     this.processing = true;
+    let retry = false;
     try {
-      const batch = [...this.pending.values()]
+      if (!this.reading.length && this.overflow.hasPages) this.reading = this.overflow.take();
+      const fromDisk = this.reading.length > 0;
+      const limit = this.options.batchSize ?? 8;
+      const batch = fromDisk ? this.reading.splice(0, limit) : [...this.pending.values()]
         .sort((left, right) => right.priority - left.priority || left.sequence - right.sequence)
-        .slice(0, this.options.batchSize ?? 8);
-      for (const item of batch) this.pending.delete(item.key);
-      await this.runBatch(batch);
+        .slice(0, limit);
+      if (!fromDisk) for (const item of batch) this.pending.delete(item.key);
+      await this.runBatch(fromDisk ? batch.filter(item => !this.pending.has(item.key)) : batch);
+      if (!this.overflow.hasPages) this.overflow.dispose();
+      this.storageErrorReported = false;
+    } catch (error) {
+      retry = true;
+      this.reportStorageError('临时事件队列', error);
     } finally {
       this.processing = false;
-      if (this.pending.size > 0) this.schedule(this.options.batchDelayMs ?? 50);
+      if (this.hasWork) this.schedule(retry ? 1000 : this.reading.length || this.overflow.hasPages ? 0 : this.options.batchDelayMs ?? 50);
       else this.resolveIdle();
     }
   }
@@ -78,7 +148,7 @@ export class TodoUpdateQueue<T> {
   private async runBatch(batch: readonly PendingUpdate<T>[]): Promise<void> {
     let cursor = 0;
     const worker = async (): Promise<void> => {
-      while (cursor < batch.length) {
+      while (!this.disposed && cursor < batch.length) {
         const item = batch[cursor];
         cursor += 1;
         if (item === undefined) return;
@@ -94,7 +164,7 @@ export class TodoUpdateQueue<T> {
   }
 
   private resolveIdle(): void {
-    if (this.processing || this.timer !== undefined || this.pending.size > 0) return;
+    if (this.processing || this.timer !== undefined || this.hasWork) return;
     for (const resolve of this.idleResolvers) resolve();
     this.idleResolvers.clear();
   }

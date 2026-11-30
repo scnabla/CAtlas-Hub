@@ -501,8 +501,20 @@ suite('已安装 VSIX', () => {
     const scope = api.todo.provider.scope;
     const matches = (uri: vscode.Uri) => api.todo.index.get(uri.toString())?.matches.map(m => m.text) ?? [];
     try {
-      await vscode.workspace.fs.createDirectory(nested);
-      await vscode.workspace.fs.writeFile(file, Buffer.from('// TODO: disk'));
+      api.todo.provider.scope = 'workspace';
+      await todo.update('showProjectMarkers', true, vscode.ConfigurationTarget.Workspace);
+      await api.todo.waitForIdleForIntegrationTest();
+      for (const folder of [directory, vscode.Uri.joinPath(directory, 'build'), nested]) {
+        const pattern = new vscode.RelativePattern(root, vscode.workspace.asRelativePath(folder, false));
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+        const ready = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`未收到测试目录创建通知：${folder.path}`)), 8000);
+          watcher.onDidCreate(() => { clearTimeout(timer); resolve(); });
+        });
+        try { await Promise.all([ready, vscode.workspace.fs.createDirectory(folder)]); }
+        finally { watcher.dispose(); }
+      }
+      await vscode.workspace.fs.writeFile(file, Buffer.from('int driver;'));
       await confirmation.update('confirmBeforeApply', false, vscode.ConfigurationTarget.Workspace);
       const files = vscode.workspace.getConfiguration('files', root);
       const watchBefore = files.get('watcherExclude');
@@ -510,9 +522,10 @@ suite('已安装 VSIX', () => {
       assert.equal((await api.exclusions.excludeFileTypes([file])).typeCount, 1);
       assert.equal(vscode.workspace.getConfiguration('files', root).get<Record<string, boolean>>('watcherExclude')?.[name + '/**'], undefined);
       assert.deepEqual(vscode.workspace.getConfiguration('files', root).get('watcherExclude'), watchBefore);
-      await todo.update('showProjectMarkers', true, vscode.ConfigurationTarget.Workspace);
-      api.todo.provider.scope = 'workspace';
-      await api.todo.refresh(true);
+      await fs.writeFile(file.fsPath, '// TODO: disk');
+      for (let i = 0; i < 100 && matches(file)[0] !== 'disk'; i++) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+      }
       assert.deepEqual(matches(file), ['disk']);
       await fs.writeFile(file.fsPath, '// TODO: external edit');
       for (let i = 0; i < 100 && matches(file)[0] !== 'external edit'; i++) {
@@ -537,9 +550,13 @@ suite('已安装 VSIX', () => {
       assert.deepEqual(matches(file), ['unsaved', 'external edit']);
       await vscode.workspace.fs.writeFile(file, Buffer.from('// TODO: changed'));
       await vscode.workspace.fs.writeFile(extra, Buffer.from('// FIXME: added'));
+      await vscode.window.showTextDocument(extra, { preview: false });
       await api.todo.refresh(false);
       assert.deepEqual(matches(file), ['changed']);
       assert.deepEqual(matches(extra), ['added']);
+      const extraTab = vscode.window.tabGroups.all.flatMap(group => group.tabs)
+        .find(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === extra.toString());
+      if (extraTab) await vscode.window.tabGroups.close(extraTab);
       await vscode.workspace.fs.delete(extra);
       await api.todo.refresh(false);
       assert.deepEqual(matches(extra), []);

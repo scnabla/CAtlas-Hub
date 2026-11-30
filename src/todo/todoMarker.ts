@@ -5,7 +5,7 @@ import { getPersonalConfiguration } from '../configuration/personalConfiguration
  * 编辑成功后的即时展示还依赖 registerTodo 更新当前文档索引，不能认为文本修改会自动同步所有视图。
  */
 import * as vscode from 'vscode';
-import { getTodoInsertionToken } from './todoCommentSyntax';
+import { getTodoInsertionToken, inferTodoLanguageId } from './todoCommentSyntax';
 import { getTodoSettings } from './todoSettings';
 import { normalizeTodoTagName } from './todoTags';
 import { isMyTodoOwner, normalizeTodoOwner, normalizeTodoOwners } from './todoOwner';
@@ -18,7 +18,7 @@ const LAST_TAG_KEY = 'projectManager.todo.lastTag';
 function markerAtCursor(editor: vscode.TextEditor, tags: readonly string[]) {
   const text = todoDocumentText(editor.document);
   const { line, character } = editor.selection.active;
-  return text === undefined ? undefined : findMarker(text, tags, editor.document.languageId, line, character);
+  return text === undefined ? undefined : findMarker(text, tags, inferTodoLanguageId(editor.document.uri.path, editor.document.languageId) ?? editor.document.languageId, line, character);
 }
 
 function captureTarget(editor: vscode.TextEditor): () => boolean {
@@ -57,7 +57,7 @@ export class TodoMarker {
     );
     if (description === undefined || !targetUnchanged()) return false;
     if (existingMarker !== undefined) return this.updateExistingMarker(editor, line, existingMarker, tag, description);
-    const token = getTodoInsertionToken(editor.document.languageId);
+    const token = getTodoInsertionToken(inferTodoLanguageId(editor.document.uri.path, editor.document.languageId) ?? editor.document.languageId);
     if (token === undefined) {
       await vscode.window.showWarningMessage(`当前语言“${editor.document.languageId}”没有受支持的安全注释语法，未插入标记。`);
       return false;
@@ -228,6 +228,7 @@ export class TodoMarker {
       await vscode.window.showInformationMessage('请先打开可编辑的文本文件。');
       return undefined;
     }
+    if (!inferTodoLanguageId(editor.document.uri.path, editor.document.languageId)) return undefined;
     if (todoDocumentText(editor.document) === undefined) return undefined;
     if (vscode.workspace.fs.isWritableFileSystem(editor.document.uri.scheme) === false) {
       await vscode.window.showWarningMessage('当前文档提供器是只读的，不能写入 TODO 标记。');

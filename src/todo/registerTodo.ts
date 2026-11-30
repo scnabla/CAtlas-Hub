@@ -7,6 +7,10 @@ import { getPersonalConfiguration, onDidChangePersonalConfiguration } from '../c
  */
 import * as vscode from 'vscode';
 import { ProjectFeatureConfigurationSource } from '../configuration/configurationTypes';
+import { collectSelectedUris, getUriComparisonKey } from '../shared/uri';
+import { TodoIndexScope } from './todoIndexScope';
+import { TodoScopeBadges } from './todoScopeBadges';
+import { isTodoMetadataPath } from './todoScanPlan';
 import { TodoIndex } from './todoIndex';
 import { TodoDecorations } from './todoDecorations';
 import { formatTodoFreshness } from './todoFreshness';
@@ -15,7 +19,7 @@ import { TodoScanner, TodoScanSummary } from './todoScanner';
 import { isMyTodoOwner } from './todoOwner';
 import { todoMatches } from './todoParser';
 import { todoDocumentText } from './todoDocumentText';
-import { createTodoParseOptions, createTodoParseOptionsForPath, getTodoSettings } from './todoSettings';
+import { createTodoParseOptionsForPath, getTodoSettings } from './todoSettings';
 import { getAllTodoTagChoices, normalizeTodoTagName, normalizeTodoTagNames } from './todoTags';
 import { TodoTreeNode, TodoTreeProvider } from './todoTreeProvider';
 import { TodoUpdateQueue } from './todoUpdateQueue';
@@ -45,8 +49,10 @@ export function registerTodo(
   initialization: Promise<void> = Promise.resolve(),
 ): RegisteredTodo {
   const index = new TodoIndex();
-  const scanner = new TodoScanner(index, output, undefined, context.workspaceState);
+  const scope = new TodoIndexScope(output);
+  const scanner = new TodoScanner(index, output, context.workspaceState, vscode.workspace.fs, scope);
   const provider = new TodoTreeProvider(index);
+  const badges = new TodoScopeBadges(scope, index, () => provider.scope === 'workspace');
   const marker = new TodoMarker(context.workspaceState, () => {
     const identities = getTodoSettings().ownerIdentities;
     return index.values().flatMap((entry) => entry.matches
@@ -118,18 +124,17 @@ export function registerTodo(
     if (refreshPolicy.shouldRefreshTree(kind)) {
       treeRefreshCount += 1;
       provider.refresh();
+      if (scope.configured) badges.refresh();
     }
   };
 
-  interface QueuedResourceUpdate {
-    readonly uri: vscode.Uri;
-    readonly deleted: boolean;
-    readonly live: boolean;
-  }
-  const updateQueue = new TodoUpdateQueue<QueuedResourceUpdate>(async (_key, update) => {
-    if (update.deleted) scanner.removeUri(update.uri);
-    else await scanner.scanUri(update.uri);
-    updateView(undefined, update.live ? 'live' : 'incremental');
+  const updateQueue = new TodoUpdateQueue<boolean>(async (key, deleted) => {
+    const uri = vscode.Uri.parse(key);
+    const relevant = () => !disposed && scope.includes(uri) && provider.scope === 'workspace' && getTodoSettings().enabled;
+    if (!relevant()) return;
+    if (deleted) scanner.removeUri(uri);
+    else await scanner.scanUri(uri, undefined, relevant);
+    updateView(undefined, 'incremental');
   }, {
     delayMs: 160,
     batchDelayMs: 60,
@@ -235,9 +240,9 @@ export function registerTodo(
     if (watcher !== undefined) return;
     watcher = vscode.workspace.createFileSystemWatcher('**/*');
     const updateResource = (uri: vscode.Uri, deleted = false): void => {
-      if (vscode.workspace.getWorkspaceFolder(uri) === undefined) return;
-      if (!deleted && createTodoParseOptionsForPath(uri.path, getTodoSettings()) === undefined) return;
-      updateQueue.enqueue(uri.toString(), { uri, deleted, live: false });
+      if (!scope.includes(uri)) return;
+      if (!scanner.accepts(uri)) return;
+      updateQueue.enqueue(uri.toString(), deleted);
     };
     watcher.onDidCreate((uri) => updateResource(uri));
     watcher.onDidChange((uri) => updateResource(uri));
@@ -247,7 +252,7 @@ export function registerTodo(
   const isRelevantDocument = (document: vscode.TextDocument): boolean => {
     if (!getTodoSettings().enabled) return false;
     if (provider.scope === 'currentFile') return document === vscode.window.activeTextEditor?.document;
-    return vscode.workspace.getWorkspaceFolder(document.uri) !== undefined;
+    return featureReady && scope.includes(document.uri);
   };
 
   // 标记命令与文档事件共用实时更新入口，使未保存的新增、删除和编辑立即进入索引。
@@ -287,7 +292,7 @@ export function registerTodo(
     const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(node.resource.uri));
     const editor = await vscode.window.showTextDocument(document, { preview: false });
     if (vscode.window.activeTextEditor !== editor) return false;
-    const options = createTodoParseOptions(document.languageId);
+    const options = createTodoParseOptionsForPath(document.uri.path, undefined, scanner.documentLanguage(document));
     const text = options && todoDocumentText(document);
     if (!options || text === undefined) return false;
     const same = (match: typeof node.match) => match.tag === node.match.tag && match.owner === node.match.owner
@@ -437,12 +442,75 @@ export function registerTodo(
     else updateView(undefined, 'live');
   };
 
+  const editScope = async (add: boolean, primary: unknown, selected: unknown): Promise<void> => {
+    const uris = collectSelectedUris(primary, selected);
+    if (!uris.length) return;
+    try {
+      await scope.edit(uris, add);
+      await refreshLoop;
+      if (!add && uris.some(uri => scope.isConfigured(uri) && scope.includes(uri))) {
+        void vscode.window.showInformationMessage('所选路径仍由上级文件夹纳入 TODO 索引。');
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage('无法修改 TODO 索引范围。' + String(error));
+    }
+  };
+
+  const folderScans = new Map<string, PromiseLike<void>>();
+  const scanFolder = async (uri?: vscode.Uri): Promise<void> => {
+    if (!uri || !scope.isConfigured(uri) || !scope.includes(uri)) {
+      void vscode.window.showInformationMessage('请先将文件夹加入 TODO 索引范围。');
+      return;
+    }
+    if (!getTodoSettings().enabled || provider.scope !== 'workspace') {
+      void vscode.window.showInformationMessage('请开启代码 TODO 并选择工作区范围。');
+      return;
+    }
+    const key = getUriComparisonKey(uri);
+    const existing = folderScans.get(key);
+    if (existing) return existing;
+    const scan = vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
+      title: '索引所选文件夹中的 TODO', cancellable: true }, async (_, token) => {
+      const active = () => !disposed && !token.isCancellationRequested && provider.scope === 'workspace'
+        && getTodoSettings().enabled && scope.isConfigured(uri) && scope.includes(uri);
+      const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.toString();
+      const folders = [uri];
+      try {
+        while (folders.length && active()) {
+          const folder = folders.pop()!;
+          if (!scope.includes(folder) || isTodoMetadataPath(folder.path + '/')) continue;
+          for (const [name, type] of await vscode.workspace.fs.readDirectory(folder)) {
+            if (!active()) break;
+            const item = vscode.Uri.joinPath(folder, name);
+            if ((type & vscode.FileType.SymbolicLink) || isTodoMetadataPath(item.path) || !scope.includes(item)
+                || vscode.workspace.getWorkspaceFolder(item)?.uri.toString() !== root) continue;
+            if (type & vscode.FileType.Directory) folders.push(item);
+            else if ((type & vscode.FileType.File) && scanner.accepts(item)) await scanner.scanUri(item, undefined, active);
+          }
+        }
+      } finally { if (!disposed) updateView(); }
+    });
+    folderScans.set(key, scan);
+    try { await scan; } finally { folderScans.delete(key); }
+  };
+
   context.subscriptions.push(
+    scope, badges, vscode.window.registerFileDecorationProvider(badges),
+    scope.onDidChange(() => {
+      badges.refresh();
+      if (!featureReady || disposed || provider.scope !== 'workspace') return;
+      scanner.invalidateCache();
+      for (const entry of index.values()) {
+        if (!scope.includes(vscode.Uri.parse(entry.uri))) scanner.removeUri(vscode.Uri.parse(entry.uri));
+      }
+      if (getTodoSettings().enabled) void refresh(false);
+    }),
     provider, view, decorations,
     updateQueue,
     {
       dispose() {
         disposed = true;
+        void scanner.flushTrackedFiles();
         for (const timer of documentTimers.values()) clearTimeout(timer);
         documentTimers.clear();
         cancellation?.cancel();
@@ -458,8 +526,8 @@ export function registerTodo(
       for (const tab of event.closed) {
         if (!(tab.input instanceof vscode.TabInputText)) continue;
         const uri = tab.input.uri;
-        if (vscode.workspace.getWorkspaceFolder(uri) === undefined) continue;
-        updateQueue.enqueue(uri.toString(), { uri, deleted: false, live: false }, 1);
+        if (!scanner.accepts(uri) || !scope.includes(uri)) continue;
+        updateQueue.enqueue(uri.toString(), false, 1);
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(scheduleActiveDocumentRefresh),
@@ -475,8 +543,8 @@ export function registerTodo(
       const timer = documentTimers.get(key);
       if (timer !== undefined) clearTimeout(timer);
       documentTimers.delete(key);
-      if (provider.scope === 'workspace' && vscode.workspace.getWorkspaceFolder(document.uri) !== undefined) {
-        updateQueue.enqueue(key, { uri: document.uri, deleted: false, live: false }, 1);
+      if (provider.scope === 'workspace' && scanner.accepts(document.uri) && scope.includes(document.uri)) {
+        updateQueue.enqueue(key, false, 1);
       } else if (provider.scope === 'currentFile') {
         void refresh();
       }
@@ -491,6 +559,9 @@ export function registerTodo(
     vscode.commands.registerCommand('projectManager.todo.refresh', () => refresh(false)),
     vscode.commands.registerCommand('projectManager.todo.fullRefresh', () => refresh(true)),
     vscode.commands.registerCommand('projectManager.todo.cancel', () => cancellation?.cancel()),
+    vscode.commands.registerCommand('projectManager.todo.addToIndexScope', (uri, selected) => editScope(true, uri, selected)),
+    vscode.commands.registerCommand('projectManager.todo.removeFromIndexScope', (uri, selected) => editScope(false, uri, selected)),
+    vscode.commands.registerCommand('projectManager.todo.indexFolder', scanFolder),
     vscode.commands.registerCommand('projectManager.todo.selectScope', chooseScope),
     vscode.commands.registerCommand('projectManager.todo.selectGrouping', chooseGrouping),
     vscode.commands.registerCommand('projectManager.todo.filter', setFilter),
@@ -515,7 +586,8 @@ export function registerTodo(
   void vscode.commands.executeCommand('setContext', 'projectManager.todoFilterActive', false);
   updateView();
   decorations.updateVisible();
-  const startupRefresh = initialization.then(() => {
+  const startupRefresh = initialization.then(async () => {
+    await scope.reload();
     if (disposed) return undefined;
     featureReady = true;
     scanSettingsSignature = createScanSettingsSignature();

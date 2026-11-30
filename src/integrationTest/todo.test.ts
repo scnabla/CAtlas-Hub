@@ -1,4 +1,7 @@
 import { getPersonalConfiguration } from '../configuration/personalConfiguration';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
@@ -6,6 +9,8 @@ import { ConfigurationTreeNode } from '../configuration/configurationTreeProvide
 import { TodoIndex } from '../todo/todoIndex';
 import { LocalTodoCandidateSearch } from '../todo/todoLocalSearch';
 import { TodoScanner } from '../todo/todoScanner';
+import { TODO_SCOPE_NAME, TodoIndexScope } from '../todo/todoIndexScope';
+import { TodoScopeBadges } from '../todo/todoScopeBadges';
 import { TODO_CACHE_KEY } from '../todo/todoPersistentCache';
 import { todoCacheSignature } from '../todo/todoCacheInventory';
 import { flattenTodoNodes } from './todoTestSupport';
@@ -34,6 +39,78 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     await setGlobalSetting('projectManager.todo', 'owner', undefined);
     await setGlobalSetting('projectManager.todo', 'ownerAliases', undefined);
     await setGlobalSetting('projectManager.todo', 'showProjectMarkers', undefined);
+  });
+
+  test('TODO 路径范围支持文件与目录并集、手动索引及外部修改', async function () {
+    const api = await getApi();
+    const todo = api.todo;
+    const root = currentWorkspaceUri();
+    const config = vscode.Uri.joinPath(root, '.vscode', TODO_SCOPE_NAME);
+    try { await vscode.workspace.fs.stat(config); this.skip(); }
+    catch (error) {
+      if (!(error instanceof vscode.FileSystemError && error.code === 'FileNotFound')) throw error;
+    }
+    const name = 'todo-scope-' + randomUUID();
+    const folder = vscode.Uri.joinPath(root, name);
+    const scripts = vscode.Uri.joinPath(folder, 'scripts');
+    const script = vscode.Uri.joinPath(scripts, 'build');
+    const existing = vscode.Uri.joinPath(scripts, 'existing.c');
+    const outside = vscode.Uri.joinPath(folder, 'outside.c');
+    const output = vscode.window.createOutputChannel('测试 TODO 范围');
+    const membership = new TodoIndexScope(output);
+    const badges = new TodoScopeBadges(membership, todo.index, () => true);
+    const command = (id: string, uri: vscode.Uri, selected?: vscode.Uri[]) =>
+      vscode.commands.executeCommand('projectManager.todo.' + id, uri, selected);
+    const write = (uri: vscode.Uri, content: string) => vscode.workspace.fs.writeFile(uri, Buffer.from(content));
+    const tags = (uri: vscode.Uri) => todo.index.get(uri.toString())?.matches.map(m => m.tag);
+    const previousScope = todo.provider.scope;
+    try {
+      todo.provider.scope = 'workspace';
+      await todo.waitForIdleForIntegrationTest();
+      await vscode.workspace.fs.createDirectory(scripts);
+      await write(script, '#!/bin/sh\n# TODO: build\n# FIXME: check\n');
+      await command('addToIndexScope', script);
+      assert.deepEqual(tags(script), ['TODO', 'FIXME']);
+      await write(existing, '// BUG: existing\n');
+      await write(outside, '// TODO: outside\n');
+      await delay(1400);
+      await command('addToIndexScope', scripts, [script, scripts]);
+      assert.equal(tags(existing), undefined);
+      assert.equal(tags(outside), undefined);
+      assert.deepEqual(JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(config)).toString()), {
+        folders: [name + '/scripts'], files: [name + '/scripts/build'],
+      });
+      const scanUri = sandbox.spy(todo.scanner, 'scanUri');
+      const scansOfExisting = () => scanUri.getCalls().filter(call => call.args[0].toString() === existing.toString()).length;
+      await Promise.all(Array.from({ length: 8 }, () => command('indexFolder', scripts)));
+      assert.equal(scansOfExisting(), 1, '连续点击同一目录应共用一轮索引');
+      assert.deepEqual(tags(existing), ['BUG']);
+      await command('indexFolder', scripts);
+      assert.equal(scansOfExisting(), 2, '索引完成后应可再次执行');
+      scanUri.restore();
+      await membership.reload();
+      assert.match(badges.provideFileDecoration(folder)?.tooltip ?? '', /BUG、FIXME、TODO/);
+      await command('removeFromIndexScope', scripts);
+      assert.equal(tags(existing), undefined);
+      assert.deepEqual(tags(script), ['TODO', 'FIXME']);
+      await write(config, JSON.stringify({ folders: [], files: [name + '/outside.c'] }));
+      await waitUntil(() => !!tags(outside) && !tags(script), '外部修改范围后未更新结果');
+      await command('removeFromIndexScope', outside);
+      assert.equal(tags(outside), undefined);
+      await write(outside, '// FIXME: excluded\n');
+      await todo.refresh();
+      assert.equal(tags(outside), undefined);
+      await vscode.workspace.fs.delete(config);
+      await waitUntil(async () => { await membership.reload(); return !membership.isConfigured(outside); }, '删除范围文件后未恢复默认范围');
+      await delay(300);
+      await write(outside, '// BUG: included again\n');
+      await waitUntil(() => tags(outside)?.[0] === 'BUG', '删除范围文件后未恢复文件监听');
+    } finally {
+      badges.dispose(); membership.dispose(); output.dispose();
+      await vscode.workspace.fs.delete(config).then(undefined, () => {});
+      await vscode.workspace.fs.delete(folder, { recursive: true }).then(undefined, () => {});
+      todo.provider.scope = previousScope;
+    }
   });
 
   test('INT-196 注册 TODO 视图、命令和配置分组', async () => {
@@ -245,6 +322,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     try {
       await setWorkspaceSetting('files', 'exclude', { ...(original ?? {}), 'src/todo-sample.ts': true });
       api.todo.provider.scope = 'workspace';
+      await api.todo.scanner.scanUri(uri);
       const summary = await api.todo.refresh();
       assert.equal(summary.truncated, false);
       assert.equal(api.todo.index.get(uri.toString())?.matches.length, 2);
@@ -253,16 +331,17 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     }
   });
 
-  test('兼容搜索在文件夹屏蔽后仍能发现未打开的源码', async () => {
+  test('文件夹屏蔽后仍处理源码变动', async () => {
     const api = await getApi();
     await closeAllEditors();
     const config = getPersonalConfiguration('files');
     const original = config.inspect<Record<string, unknown>>('exclude')?.workspaceValue;
     const source = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
-    const scanner = new TodoScanner(new TodoIndex(), api.output, { search: async () => undefined });
+    const scanner = new TodoScanner(new TodoIndex(), api.output);
     const token = new vscode.CancellationTokenSource();
     try {
       await setWorkspaceSetting('files', 'exclude', { ...original, src: true });
+      await scanner.scanUri(source);
       const summary = await scanner.scanWorkspace(token.token);
       assert.equal(summary.backend, 'vscode');
       assert.equal(scanner.index.get(source.toString())?.matches.length, 2);
@@ -272,14 +351,15 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     }
   });
 
-  test('INT-207 本地 Git 工作区使用快速候选搜索并保留未跟踪源码', async () => {
+  test('INT-207 工作区刷新只检查已知源码', async () => {
     const api = await getApi();
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
     api.todo.provider.scope = 'workspace';
+    await api.todo.scanner.scanUri(uri);
     const summary = await api.todo.refresh();
-    assert.equal(summary.backend, 'git');
+    assert.equal(summary.backend, 'vscode');
     assert.ok(summary.discoveredFiles >= summary.candidateFiles);
-    assert.ok(api.todo.index.get(uri.toString())?.matches.length === 2, 'Git 快速路径遗漏未跟踪 TODO 源码');
+    assert.ok(api.todo.index.get(uri.toString())?.matches.length === 2, '遗漏已记录的源码');
   });
 
   test('INT-208 完整扫描只绘制开始、打开文件首屏和最终结果', async () => {
@@ -297,15 +377,18 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     assert.ok(api.todo.index.values().every((entry) => entry.matches.length > 0), '零结果文件进入了可绘制索引');
   });
 
-  test('INT-209 快速后端不可用时安全回退 VS Code API', async () => {
+  test('INT-209 首次刷新不搜索工作区', async () => {
     const api = await getApi();
-    const scanner = new TodoScanner(new TodoIndex(), api.output, { search: async () => undefined });
+    await closeAllEditors();
+    const find = sandbox.stub(vscode.workspace, 'findFiles').rejects(new Error('禁止遍历'));
+    const scanner = new TodoScanner(new TodoIndex(), api.output);
     const source = new vscode.CancellationTokenSource();
     try {
       const summary = await scanner.scanWorkspace(source.token);
       assert.equal(summary.backend, 'vscode');
       assert.equal(summary.files + summary.skippedFiles, summary.candidateFiles);
-      assert.ok(summary.results >= 2);
+      assert.equal(summary.candidateFiles, 0);
+      assert.equal(find.callCount, 0);
     } finally {
       source.dispose();
     }
@@ -342,17 +425,12 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     const api = await getApi();
     await setGlobalSetting('projectManager.todo', 'owner', '');
     await setGlobalSetting('projectManager.todo', 'showProjectMarkers', false);
-    let searches = 0;
-    const scanner = new TodoScanner(new TodoIndex(), api.output, {
-      async search() {
-        searches += 1;
-        return undefined;
-      },
-    });
+    const searches = sandbox.stub(vscode.workspace, 'findFiles');
+    const scanner = new TodoScanner(new TodoIndex(), api.output);
     const source = new vscode.CancellationTokenSource();
     try {
       const summary = await scanner.scanWorkspace(source.token);
-      assert.equal(searches, 0);
+      assert.equal(searches.callCount, 0);
       assert.equal(summary.candidateFiles, 0);
       assert.equal(summary.results, 0);
     } finally {
@@ -418,19 +496,20 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
   test('INT-215 工作区扫描失败时恢复旧快照并只暴露安全错误类别', async () => {
     const api = await getApi();
     const index = new TodoIndex();
-    index.replace('file:///retained.ts', [{
+    const retained = vscode.Uri.joinPath(currentWorkspaceUri(), 'retained.ts').toString();
+    index.replace(retained, [{
       tag: 'TODO', rawTag: 'TODO', text: 'retained', line: 0,
       startCharacter: 3, endCharacter: 7, completed: false, source: 'comment',
     }], 1, 'src/retained.ts', currentWorkspaceUri().toString());
-    const scanner = new TodoScanner(index, api.output, { search: async () => { throw new TypeError('private path'); } });
+    const scanner = new TodoScanner(index, api.output, undefined, { stat: async () => { throw new TypeError('private path'); }, readFile: async () => new Uint8Array() });
     const source = new vscode.CancellationTokenSource();
     try {
       const summary = await scanner.scanWorkspace(source.token);
       assert.equal(summary.phase, 'failed');
-      assert.equal(summary.error, 'TypeError');
+      assert.ok(!summary.error?.includes('private path'));
       assert.equal(summary.stale, true);
       assert.ok(summary.results >= 1);
-      assert.equal(index.get('file:///retained.ts')?.matches[0]?.text, 'retained');
+      assert.equal(index.get(retained)?.matches[0]?.text, 'retained');
     } finally {
       source.dispose();
     }
@@ -576,48 +655,56 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     const c = vscode.Uri.joinPath(root, 'cache-fixture-c.ts');
     const texts = new Map([[a.toString(), '// TODO(scnable-test): first'], [b.toString(), '// TODO(other): foreign']]);
     const stamps = new Map([...texts.keys()].map((key) => [key, 1]));
-    sandbox.stub(vscode.workspace, 'findFiles').callsFake(async () => [...texts.keys()].map((key) => vscode.Uri.parse(key)));
+    const find = sandbox.stub(vscode.workspace, 'findFiles').rejects(new Error('禁止遍历'));
     const fileAccess = {
-      stat: async (uri: vscode.Uri) => ({ type: vscode.FileType.File,
-        mtime: stamps.get(uri.toString()) ?? 1, ctime: stamps.get(uri.toString()) ?? 1, size: texts.get(uri.toString())?.length ?? 0 }),
+      stat: async (uri: vscode.Uri) => {
+        const key = uri.toString();
+        if (!texts.has(key)) throw vscode.FileSystemError.FileNotFound(uri);
+        return { type: vscode.FileType.File, mtime: stamps.get(key) ?? 1, ctime: 0, size: texts.get(key)!.length };
+      },
       readFile: async (uri: vscode.Uri): Promise<Uint8Array> => Buffer.from(texts.get(uri.toString()) ?? ''),
     };
     const read = sandbox.stub(fileAccess, 'readFile').callsFake(async (uri) => Buffer.from(texts.get(uri.toString()) ?? ''));
-    let saved: unknown;
-    const storage = { get: () => saved, update: async (_key: string, value: unknown) => { saved = value; } } as unknown as vscode.Memento;
-    const search = { search: async () => ({ backend: 'git' as const, relativePaths: ['cache-fixture-a.ts'] }) };
-    const first = new TodoScanner(new TodoIndex(), api.output, search, storage, fileAccess);
+    const state = new Map<string, unknown>();
+    const storage = { get: (key: string) => state.get(key),
+      update: async (key: string, value: unknown) => { state.set(key, value); } } as unknown as vscode.Memento;
+    const first = new TodoScanner(new TodoIndex(), api.output, storage, fileAccess);
     const token = new vscode.CancellationTokenSource();
     try {
+      await first.scanUri(a);
+      await first.scanUri(b);
       await first.scanWorkspace(token.token);
-      assert.equal(typeof saved, 'string');
-      assert.equal(String(saved).includes('foreign'), false, '默认个人范围不能缓存其他人的标记描述');
-      const second = new TodoScanner(new TodoIndex(), api.output, search, storage, fileAccess);
+      assert.equal(typeof state.get(TODO_CACHE_KEY), 'string');
+      assert.equal(String(state.get(TODO_CACHE_KEY)).includes('foreign'), false, '默认个人范围不能缓存其他人的标记描述');
+      const second = new TodoScanner(new TodoIndex(), api.output, storage, fileAccess);
       assert.equal(second.restoreCache(), true);
       read.resetHistory();
       const warm = await second.updateWorkspace(token.token);
       assert.equal(warm.updateKind, 'incremental');
       assert.equal(read.callCount, 0);
-      assert.equal(warm.reusedFiles, 2);
+      assert.equal(warm.reusedFiles, 1);
       texts.delete(a.toString());
       texts.set(b.toString(), '// TODO(scnable-test): changed empty file');
       stamps.set(b.toString(), 2);
       texts.set(c.toString(), '// TODO(scnable-test): new file');
+      await second.scanUri(b);
+      await second.scanUri(c);
       const changed = await second.updateWorkspace(token.token);
+      assert.equal(find.callCount, 0);
       assert.equal(changed.stale, false);
       assert.equal(second.index.get(a.toString()), undefined);
       assert.equal(second.index.get(b.toString())?.matches[0]?.text, 'changed empty file');
       assert.equal(second.index.get(c.toString())?.matches[0]?.text, 'new file');
-      const beforeFailure = saved;
+      const beforeFailure = state.get(TODO_CACHE_KEY);
       stamps.set(c.toString(), 9);
       read.rejects(new Error('模拟读取失败'));
       assert.equal((await second.updateWorkspace(token.token)).phase, 'failed');
-      assert.equal(saved, beforeFailure);
+      assert.equal(state.get(TODO_CACHE_KEY), beforeFailure);
       assert.equal(second.index.size, 2);
-      const beforeCancel = saved;
+      const beforeCancel = state.get(TODO_CACHE_KEY);
       token.cancel();
       assert.equal((await second.updateWorkspace(token.token)).cancelled, true);
-      assert.equal(saved, beforeCancel);
+      assert.equal(state.get(TODO_CACHE_KEY), beforeCancel);
       assert.equal(second.index.size, 2);
     } finally { token.dispose(); }
   });
@@ -629,7 +716,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     await closeAllEditors();
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'size-policy-fixture.ts');
     const limit = 2 * 1024 * 1024;
-    let size = limit + 1;
+    let size = limit;
     let stamp = 1;
     sandbox.stub(vscode.workspace, 'findFiles').resolves([uri]);
     const readFile = sandbox.stub().callsFake(async () => {
@@ -637,20 +724,23 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
       return Buffer.from('// TODO(scnable-test): boundary\n'.padEnd(size, ' '));
     });
     const access = { stat: async () => ({ type: vscode.FileType.File, mtime: stamp, ctime: stamp, size }), readFile };
-    let saved: unknown;
-    const storage = { get: () => saved, update: async (_key: string, value: unknown) => { saved = value; } } as unknown as vscode.Memento;
-    const search = { search: async () => ({ backend: 'git' as const, relativePaths: ['size-policy-fixture.ts'] }) };
+    const state = new Map<string, unknown>();
+    const storage = { get: (key: string) => state.get(key),
+      update: async (key: string, value: unknown) => { state.set(key, value); } } as unknown as vscode.Memento;
     const token = new vscode.CancellationTokenSource();
     try {
-      const first = new TodoScanner(new TodoIndex(), api.output, search, storage, access);
+      const first = new TodoScanner(new TodoIndex(), api.output, storage, access);
+      await first.scanUri(uri);
+      readFile.resetHistory();
+      size = limit + 1;
       const full = await first.scanWorkspace(token.token);
       assert.equal(full.phase, 'complete');
       assert.equal(full.oversizedFiles, 1);
       assert.equal(full.files, 0);
       assert.equal(full.skippedFiles, 1);
       assert.equal(readFile.callCount, 0);
-      assert.equal(typeof saved, 'string', '按大小跳过不能阻断正常缓存');
-      const second = new TodoScanner(new TodoIndex(), api.output, search, storage, access);
+      assert.equal(typeof state.get(TODO_CACHE_KEY), 'string', '按大小跳过不能阻断正常缓存');
+      const second = new TodoScanner(new TodoIndex(), api.output, storage, access);
       assert.equal(second.restoreCache(), true);
       const warm = await second.updateWorkspace(token.token);
       assert.equal(warm.updateKind, 'incremental');
@@ -676,7 +766,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     const api = await getApi();
     await api.todo.waitForIdleForIntegrationTest();
     let raw = '{broken';
-    const scanner = new TodoScanner(new TodoIndex(), api.output, undefined,
+    const scanner = new TodoScanner(new TodoIndex(), api.output,
       { get: () => raw, update: async () => undefined } as unknown as vscode.Memento);
     assert.equal(scanner.restoreCache(), false);
     const document = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts'));
@@ -692,6 +782,72 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
     assert.equal(scanner.restoreCache(), false);
     assert.deepEqual(scanner.index.snapshot(), before);
     assert.equal(TODO_CACHE_KEY.startsWith('projectManager.todo.'), true);
+  });
+
+  test('工作区监听未打开源码的外部创建、修改和删除', async () => {
+    const api = await getApi();
+    api.todo.provider.scope = 'workspace';
+    await api.todo.refresh(false);
+    const uri = vscode.Uri.joinPath(currentWorkspaceUri(), `event-${randomUUID()}.rev2.c`);
+    const change = async (value?: string) => {
+      await promisify(execFile)(process.execPath, ['-e',
+        'const fs = require("node:fs"); const [, path, value] = process.argv; if (value) fs.writeFileSync(path, value); else fs.unlinkSync(path);',
+        uri.fsPath, ...(value ? [value] : [])], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    };
+    try {
+      await change('// TODO: first');
+      await waitUntil(() => api.todo.index.get(uri.toString())?.matches[0]?.text === 'first', '遗漏外部创建');
+      await change('// TODO: second');
+      await waitUntil(() => api.todo.index.get(uri.toString())?.matches[0]?.text === 'second', '遗漏外部修改');
+      await change();
+      await waitUntil(() => !api.todo.index.get(uri.toString()), '遗漏外部删除');
+    } finally {
+      await vscode.workspace.fs.delete(uri).then(undefined, () => undefined);
+    }
+  });
+
+  test('构建产物不读盘或文档文本，无后缀文件在关闭和重启后保留语言', async () => {
+    const api = await getApi();
+    await closeAllEditors();
+    const root = currentWorkspaceUri();
+    const state = new Map<string, unknown>();
+    const storage = { get: (key: string) => state.get(key),
+      update: async (key: string, value: unknown) => { state.set(key, value); } } as unknown as vscode.Memento;
+    const access = {
+      stat: sandbox.stub().resolves({ type: vscode.FileType.File, size: 18, mtime: 3, ctime: 3 }),
+      readFile: sandbox.stub().resolves(Buffer.from('# TODO: closed')),
+    };
+    const scanner = new TodoScanner(new TodoIndex(), api.output, storage, access);
+    const source = new vscode.CancellationTokenSource();
+    const uri = vscode.Uri.joinPath(root, `script-${randomUUID()}`);
+    try {
+      for (const name of ['driver.o.cmd', '.driver.o.cmd', 'driver.mod.c']) {
+        const generated = vscode.Uri.joinPath(root, name);
+        const getText = sandbox.stub().throws(new Error('禁止读取'));
+        const live = { uri: generated, languageId: 'cpp', getText } as unknown as vscode.TextDocument;
+        await scanner.scanUri(generated);
+        await scanner.scanUri(generated, live);
+        scanner.scanDocument(live);
+        assert.equal(getText.callCount, 0);
+      }
+      await scanner.scanUri(uri);
+      await scanner.scanWorkspace(source.token);
+      assert.equal(access.stat.callCount, 0);
+      assert.equal(access.readFile.callCount, 0);
+
+      await vscode.workspace.fs.writeFile(uri, Buffer.from('# empty'));
+      const document = await vscode.languages.setTextDocumentLanguage(await vscode.workspace.openTextDocument(uri), 'shellscript');
+      scanner.scanDocument(document);
+      await scanner.flushTrackedFiles();
+      const restarted = new TodoScanner(new TodoIndex(), api.output, storage, access);
+      restarted.restoreCache();
+      await restarted.updateWorkspace(source.token);
+      assert.equal(access.readFile.callCount, 1);
+      assert.equal(restarted.index.get(uri.toString())?.matches[0]?.text, 'closed');
+    } finally {
+      source.dispose();
+      await vscode.workspace.fs.delete(uri).then(undefined, () => undefined);
+    }
   });
 
   test('INT-229 关闭已屏蔽文件后仍能从磁盘读取标记', async () => {

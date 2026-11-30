@@ -78,6 +78,13 @@ export class TodoIndex {
     return this.entries.delete(uri);
   }
 
+  public pruneEmptyRevisions(through: number): void {
+    if (this.revisions.size - this.entries.size < 512) return;
+    for (const [key, revision] of this.revisions) {
+      if (revision <= through && !this.entries.has(key)) this.revisions.delete(key);
+    }
+  }
+
   public clear(): void {
     this.generation++;
     this.matchCount = 0;

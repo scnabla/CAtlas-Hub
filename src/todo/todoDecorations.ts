@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { todoDocumentText } from './todoDocumentText';
 import { parseTodoText } from './todoParser';
-import { createTodoParseOptions, getTodoSettings } from './todoSettings';
+import { createTodoParseOptionsForPath, getTodoSettings } from './todoSettings';
 import { TodoSeverity } from './todoTypes';
 
 const COLORS: Readonly<Record<TodoSeverity, string>> = {
@@ -54,7 +54,7 @@ export class TodoDecorations implements vscode.Disposable {
 
   private updateEditor(editor: vscode.TextEditor): void {
     const settings = getTodoSettings();
-    const options = createTodoParseOptions(editor.document.languageId, settings);
+    const options = createTodoParseOptionsForPath(editor.document.uri.path, settings, editor.document.languageId);
     const ranges = new Map<TodoSeverity, vscode.Range[]>();
     for (const severity of Object.keys(COLORS) as TodoSeverity[]) ranges.set(severity, []);
     if (settings.enabled && settings.highlight && options !== undefined) {

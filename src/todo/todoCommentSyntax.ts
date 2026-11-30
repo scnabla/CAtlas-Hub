@@ -1,3 +1,5 @@
+import { isTodoMetadataPath } from './todoScanPlan';
+
 export interface TodoCommentSyntax {
   readonly lineTokens: readonly string[];
   readonly blockTokens: readonly { readonly open: string; readonly close: string }[];
@@ -28,6 +30,7 @@ const LANGUAGE_SYNTAX: Readonly<Record<string, TodoCommentSyntax>> = {
   ruby: HASH_STYLE,
   shellscript: HASH_STYLE,
   makefile: HASH_STYLE,
+  kconfig: HASH_STYLE,
   yaml: HASH_STYLE,
   dockerfile: HASH_STYLE,
   powershell: { lineTokens: ['#'], blockTokens: [{ open: '<#', close: '#>' }] },
@@ -45,6 +48,8 @@ const LANGUAGE_SYNTAX: Readonly<Record<string, TodoCommentSyntax>> = {
 
 const EXTENSION_LANGUAGE: Readonly<Record<string, string>> = {
   '.c': 'c', '.h': 'c', '.cc': 'cpp', '.cpp': 'cpp', '.cxx': 'cpp', '.hpp': 'cpp',
+  '.hh': 'cpp', '.hxx': 'cpp', '.cu': 'cuda-cpp', '.cuh': 'cuda-cpp',
+  '.mk': 'makefile', '.bash': 'shellscript', '.zsh': 'shellscript',
   '.cs': 'csharp', '.java': 'java', '.js': 'javascript', '.jsx': 'javascriptreact',
   '.ts': 'typescript', '.tsx': 'typescriptreact', '.go': 'go', '.rs': 'rust', '.swift': 'swift',
   '.kt': 'kotlin', '.php': 'php', '.py': 'python', '.rb': 'ruby', '.sh': 'shellscript',
@@ -60,20 +65,28 @@ export const TODO_SEARCH_GLOBS = [
   '**/Makefile',
 ] as const;
 
-// findFiles 的包含模式区分大小写；扩展名识别同时支持 .c、.C 等写法。
-export const TODO_SOURCE_GLOB = '{' + TODO_SEARCH_GLOBS.map(glob =>
-  glob.replace(/[a-z]/gi, letter => '[' + letter.toLowerCase() + letter.toUpperCase() + ']')).join(',') + '}';
-
 export function getTodoCommentSyntax(languageId: string): TodoCommentSyntax | undefined {
   return LANGUAGE_SYNTAX[languageId];
 }
 
-export function inferTodoLanguageId(path: string): string | undefined {
-  const fileName = path.replaceAll('\\', '/').split('/').pop()?.toLocaleLowerCase() ?? '';
-  if (fileName === 'dockerfile') return 'dockerfile';
-  if (fileName === 'makefile') return 'makefile';
-  const dot = fileName.lastIndexOf('.');
-  return dot < 0 ? undefined : EXTENSION_LANGUAGE[fileName.slice(dot)];
+const NAMED_FILES = new Map([
+  ['dockerfile', 'dockerfile'], ['makefile', 'makefile'], ['gnumakefile', 'makefile'],
+  ['kbuild', 'makefile'], ['kconfig', 'kconfig'],
+]);
+
+export function inferTodoLanguageId(path: string, documentLanguage?: string): string | undefined {
+  if (isTodoMetadataPath(path.replaceAll('\\', '/'))) return undefined;
+  const name = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1).toLowerCase();
+  if (!name || /(?:\.mod\.c|\.min\.(?:js|css))$/.test(name)) return undefined;
+  const dot = name.lastIndexOf('.');
+  if (name.endsWith('.cmd') && (dot === 0 || name.indexOf('.') !== dot)) return undefined;
+  const named = NAMED_FILES.get(name);
+  const inferred = named ?? (dot > 0 ? EXTENSION_LANGUAGE[name.slice(dot)] : undefined);
+  if (!inferred && dot >= 0) return undefined;
+  if (documentLanguage === 'markdown' || (documentLanguage && Object.hasOwn(LANGUAGE_SYNTAX, documentLanguage))) {
+    return documentLanguage;
+  }
+  return inferred;
 }
 
 export function getTodoInsertionToken(languageId: string): { readonly open: string; readonly close: string } | undefined {

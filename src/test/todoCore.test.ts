@@ -32,6 +32,21 @@ const SAMPLE_MATCH: TodoMatch = {
   startCharacter: 3, endCharacter: 7, completed: false, source: 'comment',
 };
 
+describe('TODO 文件名白名单', () => {
+  it('批处理单后缀、允许多点的源码、已知构建产物与无后缀语言', () => {
+    assert.equal(inferTodoLanguageId('C:\\build.v1\\setup.CMD'), 'bat');
+    for (const name of ['.cmd', '.foo.o.cmd', 'foo.o.cmd', 'foo.bar.cmd', 'foo.mod.c', 'bundle.min.js', 'theme.min.css', 'x.bin']) {
+      assert.equal(inferTodoLanguageId(name), undefined);
+      assert.equal(inferTodoLanguageId(name, 'cpp'), undefined);
+    }
+    assert.equal(inferTodoLanguageId('board.rev2.c'), 'c');
+    assert.equal(inferTodoLanguageId('main.test.ts'), 'typescript');
+    assert.equal(inferTodoLanguageId('Kconfig'), 'kconfig');
+    assert.equal(inferTodoLanguageId('configure'), undefined);
+    assert.equal(inferTodoLanguageId('configure', 'shellscript'), 'shellscript');
+  });
+});
+
 describe('TODO 任务描述', () => {
   it('规范化空白并限制 30 个 Unicode 字符', () => {
     assert.equal(normalizeTodoDescription('  添加   账号功能  '), '添加 账号功能');
@@ -381,6 +396,33 @@ describe('代码 TODO 后台更新队列与更新时间', () => {
     queue.dispose();
 
     assert.deepEqual(processed.sort(), ['a:new', 'b:only']);
+  });
+
+  it('事件积压跨页后保留每个路径及最后一次变动', async () => {
+    const processed = new Map<string, boolean>();
+    const queue = new TodoUpdateQueue<boolean>(async (key, deleted) => {
+      processed.set(key, deleted);
+    }, { delayMs: 0, batchDelayMs: 0, batchSize: 128 });
+    try {
+      for (let i = 0; i < 50_000; i++) queue.enqueue('src/文件-' + i, false);
+      for (let i = 0; i < 50_000; i += 37) queue.enqueue('src/文件-' + i, true);
+      await queue.whenIdle();
+      assert.equal(processed.size, 50_000);
+      for (let i = 0; i < 50_000; i++) assert.equal(processed.get('src/文件-' + i), i % 37 === 0);
+      queue.enqueue('src/新文件', false);
+      await queue.whenIdle();
+      assert.equal(processed.get('src/新文件'), false);
+    } finally { queue.dispose(); }
+  });
+
+  it('积压期间关闭队列会释放待处理事件并结束等待', async () => {
+    let count = 0;
+    const queue = new TodoUpdateQueue<string>(async () => { count++; });
+    for (let i = 0; i < 1_500; i++) queue.enqueue(String(i), '修改');
+    const idle = queue.whenIdle();
+    queue.dispose();
+    await idle;
+    assert.equal(count, 0);
   });
 
   it('按分钟、小时和天显示上次完整更新时间', () => {
