@@ -30,7 +30,8 @@ function captureTarget(editor: vscode.TextEditor): () => boolean {
 export class TodoMarker {
   public constructor(
     private readonly state: vscode.Memento,
-    private readonly getExistingDescriptions: () => readonly string[] = () => [],
+    private readonly getExistingDescriptions: () => readonly string[],
+    private readonly onMarked: (document: vscode.TextDocument) => Promise<void>,
   ) {}
 
   public async quickMark(repeatLast = false): Promise<boolean> {
@@ -67,7 +68,13 @@ export class TodoMarker {
     const text = `${indent}${token.open} ${tag}(${owner}): ${description}${suffix}${editor.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n'}`;
     const edit = new vscode.WorkspaceEdit();
     edit.insert(editor.document.uri, new vscode.Position(line.lineNumber, 0), text);
-    return vscode.workspace.applyEdit(edit);
+    return this.applyMark(edit, editor.document);
+  }
+
+  private async applyMark(edit: vscode.WorkspaceEdit, document: vscode.TextDocument): Promise<boolean> {
+    const changed = await vscode.workspace.applyEdit(edit);
+    if (changed) await this.onMarked(document);
+    return changed;
   }
 
   public async changeMark(forcedTag?: string): Promise<boolean> {
@@ -219,7 +226,7 @@ export class TodoMarker {
       edit.replace(editor.document.uri, new vscode.Range(line.lineNumber, marker.tagStart, line.lineNumber, marker.tagEnd), tag);
     }
     edit.replace(editor.document.uri, new vscode.Range(line.lineNumber, marker.syntaxEnd, line.lineNumber, marker.descriptionEnd), replacement);
-    return vscode.workspace.applyEdit(edit);
+    return this.applyMark(edit, editor.document);
   }
 
   private async getWritableEditor(): Promise<vscode.TextEditor | undefined> {

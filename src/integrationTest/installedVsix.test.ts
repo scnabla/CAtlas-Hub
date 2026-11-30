@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { TODO_SCOPE_NAME } from '../todo/todoIndexScope';
 import { createEmptyCatalogLibrary } from '../projectCatalog/catalogStore';
 import type { ProjectButlerApi } from '../testing/projectButlerApi';
 
@@ -11,6 +12,26 @@ const EXPECTED_VERSION = process.env.PROJECT_BUTLER_TEST_VERSION;
 if (!EXTENSION_ID || !EXPECTED_VERSION) throw new Error('安装测试必须由准确候选包验证流程提供扩展 ID 和版本。');
 
 suite('已安装 VSIX', () => {
+  let createdScopePath: string | undefined;
+  suiteSetup(async () => {
+    const root = vscode.workspace.workspaceFolders![0]!.uri.fsPath;
+    const file = path.join(root, '.vscode', TODO_SCOPE_NAME);
+    try { await fs.stat(file); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      createdScopePath = file;
+    }
+  });
+  suiteTeardown(async () => {
+    if (!createdScopePath) return;
+    try {
+      const data = JSON.parse(await fs.readFile(createdScopePath, 'utf8'));
+      if (data.files.length === 0 && data.folders.length === 0) await fs.unlink(createdScopePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  });
+
   test('INT-158 隔离环境安装 VSIX 后扩展标识、版本和激活正确', async () => {
     const extension = vscode.extensions.getExtension<ProjectButlerApi>(EXTENSION_ID);
     assert.ok(extension);
@@ -469,6 +490,7 @@ suite('已安装 VSIX', () => {
       await editor.edit(e => e.insert(new vscode.Position(0, 0), '// TODO(dev): real\n'));
       assert.equal(await vscode.commands.executeCommand('projectManager.todo.removeMark', node), false);
     } finally {
+      await vscode.commands.executeCommand('projectManager.todo.removeFromIndexScope', uri);
       marker.requestDescription = request;
       api.todo.provider.scope = scope;
       await state.update(key, last);
@@ -515,6 +537,7 @@ suite('已安装 VSIX', () => {
         finally { watcher.dispose(); }
       }
       await vscode.workspace.fs.writeFile(file, Buffer.from('int driver;'));
+      await vscode.commands.executeCommand('projectManager.todo.addToIndexScope', directory);
       await confirmation.update('confirmBeforeApply', false, vscode.ConfigurationTarget.Workspace);
       const files = vscode.workspace.getConfiguration('files', root);
       const watchBefore = files.get('watcherExclude');
@@ -565,6 +588,7 @@ suite('已安装 VSIX', () => {
       await confirmation.update('confirmBeforeApply', previousConfirmation, vscode.ConfigurationTarget.Workspace);
       await todo.update('showProjectMarkers', show, vscode.ConfigurationTarget.Workspace);
       for (const rule of settings) await rule.config.update(rule.key, rule.original, vscode.ConfigurationTarget.Workspace);
+      await vscode.commands.executeCommand('projectManager.todo.removeFromIndexScope', directory);
       await vscode.workspace.fs.delete(directory, { recursive: true });
     }
   });

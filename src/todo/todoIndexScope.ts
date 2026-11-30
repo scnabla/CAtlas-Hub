@@ -29,7 +29,24 @@ async function readPaths(root: vscode.Uri): Promise<Paths | undefined> {
       || !paths.files.every(p => validPath(p, false)) || !paths.folders.every(p => validPath(p, true))) {
     throw new Error('files 和 folders 必须是项目相对路径数组。');
   }
-  return { folders: [...new Set<string>(paths.folders)].sort(), files: [...new Set<string>(paths.files)].sort() };
+  return { folders: paths.folders, files: paths.files };
+}
+
+function hasParentFolder(path: string, folders: ReadonlyMap<string, string>): boolean {
+  for (const parent of ancestors(path)) if (folders.has(parent)) return true;
+  return false;
+}
+
+function pathUnion(root: vscode.Uri, paths: Paths): Paths {
+  const folders = new Map(paths.folders.map(p => [key(root, p), p]));
+  const files = new Map(paths.files.map(p => [key(root, p), p]));
+  for (const name of files.keys()) {
+    if (folders.has(name) || hasParentFolder(name, folders)) files.delete(name);
+  }
+  for (const name of folders.keys()) {
+    if (hasParentFolder(name, folders)) folders.delete(name);
+  }
+  return { folders: [...folders.values()].sort(), files: [...files.values()].sort() };
 }
 
 class RootScope {
@@ -100,7 +117,7 @@ export class TodoIndexScope implements vscode.Disposable {
         const id = folder.uri.toString();
         try {
           const paths = await readPaths(folder.uri);
-          if (paths) next.set(id, new RootScope(folder.uri, paths));
+          if (paths) next.set(id, new RootScope(folder.uri, pathUnion(folder.uri, paths)));
         } catch (error) {
           this.output.appendLine('无法读取 ' + vscode.Uri.joinPath(folder.uri, configPath).fsPath + '：' + String(error));
           next.set(id, this.roots.get(id) ?? new RootScope(folder.uri, emptyPaths()));
@@ -123,7 +140,7 @@ export class TodoIndexScope implements vscode.Disposable {
 
   includes(uri: vscode.Uri): boolean {
     const loc = this.location(uri);
-    return !!loc && (!loc.scope || loc.scope.source(loc.path) !== undefined);
+    return loc?.scope?.source(loc.path) !== undefined;
   }
 
   describe(uri: vscode.Uri): string | undefined {
@@ -148,7 +165,8 @@ export class TodoIndexScope implements vscode.Disposable {
       paths.files.map(path => vscode.Uri.joinPath(root, path).toString()));
   }
 
-  async edit(uris: readonly vscode.Uri[], add: boolean): Promise<void> {
+  async edit(uris: readonly vscode.Uri[], action: 'add' | 'remove' | 'includeMarkedFile'): Promise<vscode.Uri[]> {
+    const coveredFiles: vscode.Uri[] = [];
     try {
       await this.serial(async () => {
         const groups = new Map<vscode.WorkspaceFolder, { uri: vscode.Uri; path: string }[]>();
@@ -163,19 +181,28 @@ export class TodoIndexScope implements vscode.Disposable {
           const root = folder.uri;
           const config = vscode.Uri.joinPath(root, configPath);
           const previous = await readPaths(root);
-          const paths = previous ?? emptyPaths();
+          const paths = previous ? pathUnion(root, previous) : emptyPaths();
           const files = new Map(paths.files.map(p => [key(root, p), p]));
           const folders = new Map(paths.folders.map(p => [key(root, p), p]));
+          const selectedFiles: typeof items = [];
           for (const item of items) {
             const name = key(root, item.path);
-            if (!add) { files.delete(name); folders.delete(name); continue; }
+            if (action === 'remove') { files.delete(name); folders.delete(name); continue; }
+            if (action === 'includeMarkedFile') {
+              if (!files.has(name)) files.set(name, item.path);
+              continue;
+            }
             const stat = await vscode.workspace.fs.stat(item.uri);
             const isFolder = (stat.type & vscode.FileType.Directory) !== 0;
+            if (!isFolder) selectedFiles.push(item);
             (isFolder ? files : folders).delete(name);
             (isFolder ? folders : files).set(name, item.path);
           }
-          const next = { folders: [...folders.values()].sort(), files: [...files.values()].sort() };
-          if (JSON.stringify(paths) === JSON.stringify(next)) continue;
+          const next = pathUnion(root, { folders: [...folders.values()], files: [...files.values()] });
+          for (const item of selectedFiles) {
+            if (hasParentFolder(key(root, item.path), folders)) coveredFiles.push(item.uri);
+          }
+          if (JSON.stringify(previous ?? emptyPaths()) === JSON.stringify(next)) continue;
           if (vscode.workspace.textDocuments.some(d => d.isDirty && getUriComparisonKey(d.uri) === getUriComparisonKey(config))) {
             throw new Error('请先保存范围文件中的修改。');
           }
@@ -191,6 +218,7 @@ export class TodoIndexScope implements vscode.Disposable {
         }
       });
     } finally { await this.reload(); }
+    return coveredFiles;
   }
 
   dispose(): void {

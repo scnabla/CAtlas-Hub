@@ -19,6 +19,16 @@ import { closeAllEditors, createCatalogForWorkspace, currentWorkspaceUri, delay,
 suite('代码 TODO 聚合、导航与快速标记', () => {
   const sandbox = sinon.createSandbox();
 
+  let fixtureScope: vscode.Uri | undefined;
+
+  async function selectFixturePath(uri: vscode.Uri): Promise<void> {
+    const config = vscode.Uri.joinPath(currentWorkspaceUri(), '.vscode', TODO_SCOPE_NAME);
+    await assert.rejects(async () => vscode.workspace.fs.stat(config),
+      (error: unknown) => error instanceof vscode.FileSystemError && error.code === 'FileNotFound');
+    fixtureScope = config;
+    await vscode.commands.executeCommand('projectManager.todo.addToIndexScope', uri);
+  }
+
   setup(async () => {
     await setGlobalSetting('projectManager.todo', 'enabled', true);
     await setGlobalSetting('projectManager.todo', 'tags', ['TODO', 'FIXME', 'BUG', 'HACK', 'XXX']);
@@ -31,6 +41,10 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   teardown(async () => {
     sandbox.restore();
+    if (fixtureScope) {
+      await vscode.workspace.fs.delete(fixtureScope);
+      fixtureScope = undefined;
+    }
     await closeAllEditors();
     await setGlobalSetting('projectManager.todo', 'enabled', undefined);
     await setGlobalSetting('projectManager.todo', 'tags', undefined);
@@ -78,7 +92,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
       assert.equal(tags(existing), undefined);
       assert.equal(tags(outside), undefined);
       assert.deepEqual(JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(config)).toString()), {
-        folders: [name + '/scripts'], files: [name + '/scripts/build'],
+        folders: [name + '/scripts'], files: [],
       });
       const scanUri = sandbox.spy(todo.scanner, 'scanUri');
       const scansOfExisting = () => scanUri.getCalls().filter(call => call.args[0].toString() === existing.toString()).length;
@@ -93,7 +107,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
       await command('removeFromIndexScope', scripts);
       assert.equal(Buffer.from(await vscode.workspace.fs.readFile(existing)).toString(), '// BUG: existing\n');
       assert.equal(tags(existing), undefined);
-      assert.deepEqual(tags(script), ['TODO', 'FIXME']);
+      assert.equal(tags(script), undefined);
       await write(config, JSON.stringify({ folders: [], files: [name + '/outside.c'] }));
       await waitUntil(() => !!tags(outside) && !tags(script), '外部修改范围后未更新结果');
       await command('removeFromIndexScope', outside);
@@ -102,16 +116,102 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
       await write(outside, '// FIXME: excluded\n');
       await todo.refresh();
       assert.equal(tags(outside), undefined);
+      const siblingFile = vscode.Uri.joinPath(folder, 'scripts-extra', 'test.c');
+      const subdir = vscode.Uri.joinPath(scripts, 'sub');
+      await vscode.workspace.fs.createDirectory(subdir);
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(folder, 'scripts-extra'));
+      await write(siblingFile, '// FIXME: sibling\n');
+      const readScope = async () => JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(config)).toString());
+      await command('addToIndexScope', script, [script, existing]);
+      assert.deepEqual(await readScope(), { folders: [], files: [name + '/scripts/build', name + '/scripts/existing.c'] });
+      await command('addToIndexScope', subdir, [subdir, siblingFile]);
+      await command('addToIndexScope', scripts);
+      const union = { folders: [name + '/scripts'], files: [name + '/scripts-extra/test.c'] };
+      assert.deepEqual(await readScope(), union);
+      await command('addToIndexScope', script, [subdir, script, existing]);
+      assert.deepEqual(await readScope(), union);
+      assert.deepEqual(tags(existing), ['BUG']);
+      await write(config, JSON.stringify({ folders: [name + '/scripts/sub', name + '/scripts'],
+        files: [...union.files, name + '/scripts/build', name + '/scripts/build'] }));
+      await command('removeFromIndexScope', scripts);
+      assert.deepEqual(await readScope(), { folders: [], files: union.files });
+      assert.deepEqual(tags(siblingFile), ['FIXME']);
+      await command('addToIndexScope', root, [root, subdir, script]);
+      assert.deepEqual(await readScope(), { folders: ['.'], files: [] });
       await vscode.workspace.fs.delete(config);
       await waitUntil(async () => { await membership.reload(); return !membership.isConfigured(outside); }, '删除范围文件后未恢复默认范围');
       await delay(300);
-      await write(outside, '// BUG: included again\n');
-      await waitUntil(() => tags(outside)?.[0] === 'BUG', '删除范围文件后未恢复文件监听');
+      await write(outside, '// BUG: outside scope\n');
+      await openText(outside);
+      await todo.refresh();
+      assert.equal(tags(outside), undefined, '删除清单后打开和修改文件仍应保持空索引');
     } finally {
       badges.dispose(); membership.dispose(); output.dispose();
       await vscode.workspace.fs.delete(config).then(undefined, () => {});
       await vscode.workspace.fs.delete(folder, { recursive: true }).then(undefined, () => {});
       todo.provider.scope = previousScope;
+    }
+  });
+
+  test('标记成功后合并文件路径，复用上级目录，取消操作保留原范围', async function () {
+    const { todo } = await getApi();
+    const root = currentWorkspaceUri();
+    const config = vscode.Uri.joinPath(root, '.vscode', TODO_SCOPE_NAME);
+    try { await vscode.workspace.fs.stat(config); this.skip(); }
+    catch (error) {
+      if (!(error instanceof vscode.FileSystemError && error.code === 'FileNotFound')) throw error;
+    }
+    const prefix = 'todo-mark-' + randomUUID();
+    const folder = vscode.Uri.joinPath(root, prefix);
+    const covered = vscode.Uri.joinPath(folder, 'lib');
+    const child = vscode.Uri.joinPath(covered, 'a.c');
+    const single = vscode.Uri.joinPath(folder, 'main.c');
+    const previous = todo.provider.scope;
+    const readPaths = async () => JSON.parse(Buffer.from(await vscode.workspace.fs.readFile(config)).toString());
+    const mark = (command: string) => vscode.commands.executeCommand<boolean>('projectManager.todo.' + command);
+    const firstChoice = (items: readonly unknown[]) => items[0];
+    stubQuickPick(sandbox, [undefined, 'TODO', firstChoice, firstChoice, firstChoice]);
+    stubInputBox(sandbox, ['检查入口', '检查初始化', '检查返回值']);
+    try {
+      todo.provider.scope = 'workspace';
+      await todo.waitForIdleForIntegrationTest();
+      await vscode.workspace.fs.createDirectory(covered);
+      for (const file of [child, single]) await vscode.workspace.fs.writeFile(file, Buffer.from('int value;\n'));
+      const editor = await openText(single);
+      assert.equal(await mark('quickMark'), false);
+      await assert.rejects(readPaths, (e: unknown) => e instanceof vscode.FileSystemError && e.code === 'FileNotFound');
+      assert.equal(await mark('quickMark'), true);
+      const files = [prefix + '/main.c'];
+      assert.deepEqual(await readPaths(), { folders: [], files });
+      await vscode.commands.executeCommand('projectManager.todo.addToIndexScope', covered);
+      const merged = { folders: [prefix + '/lib'], files };
+      assert.equal(todo.index.get(single.toString())?.matches.length, 1);
+      editor.selection = new vscode.Selection(1, 0, 1, 0);
+      assert.equal(await mark('repeatLastMark'), true);
+      assert.deepEqual(await readPaths(), merged);
+      assert.equal(todo.index.get(single.toString())?.matches.length, 2);
+      assert.equal(await editor.document.save(), true);
+      await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+      const open = (uri: vscode.Uri) => vscode.window.tabGroups.all.some(group =>
+        group.tabs.some(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri.toString()));
+      assert.equal(open(single), false);
+      await todo.waitForIdleForIntegrationTest();
+      assert.equal(todo.index.get(single.toString())?.matches.length, 2);
+      await openText(child);
+      assert.equal(await mark('repeatLastMark'), true);
+      assert.deepEqual(await readPaths(), merged);
+      assert.equal(todo.index.get(child.toString())?.matches.length, 1);
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      assert.equal(open(child), false);
+      await waitUntil(() => !todo.index.get(child.toString()), '放弃未保存标记后应恢复磁盘内容');
+      await todo.refresh();
+      assert.equal(todo.index.get(single.toString())?.matches.length, 2);
+      assert.equal(todo.index.get(child.toString()), undefined);
+      assert.deepEqual(await readPaths(), merged);
+    } finally {
+      await vscode.workspace.fs.delete(config).then(undefined, () => {});
+      await vscode.workspace.fs.delete(folder, { recursive: true }).then(undefined, () => {});
+      todo.provider.scope = previous;
     }
   });
 
@@ -223,6 +323,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-201 工作区扫描按完整任务描述分组且不重复磁盘与打开文档', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
     await openText(uri);
     api.todo.provider.scope = 'workspace';
@@ -286,6 +387,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-204 工作区范围使用未保存文档增量覆盖扫描结果', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     await vscode.commands.executeCommand('projectManager.todoView.focus');
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
     const editor = await openText(uri);
@@ -317,6 +419,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-206 工作区扫描包含单独屏蔽的未打开源码', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     await closeAllEditors();
     const configuration = getPersonalConfiguration('files');
     const original = configuration.inspect<Record<string, unknown>>('exclude')?.workspaceValue;
@@ -355,6 +458,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-207 工作区刷新只检查已知源码', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
     api.todo.provider.scope = 'workspace';
     await api.todo.scanner.scanUri(uri);
@@ -366,6 +470,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-208 完整扫描只绘制开始、打开文件首屏和最终结果', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     await openText(vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts'));
     await delay(220);
     await api.todo.waitForIdleForIntegrationTest();
@@ -626,6 +731,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-228 打开的排除文件在完整更新结束后仍保留实时个人标记', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     const configuration = getPersonalConfiguration('files');
     const original = configuration.inspect<Record<string, unknown>>('exclude')?.workspaceValue;
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');
@@ -788,6 +894,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('工作区监听未打开源码的外部创建、修改和删除', async () => {
     const api = await getApi();
+    await selectFixturePath(currentWorkspaceUri());
     api.todo.provider.scope = 'workspace';
     await api.todo.refresh(false);
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), `event-${randomUUID()}.rev2.c`);
@@ -854,6 +961,7 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
 
   test('INT-229 关闭已屏蔽文件后仍能从磁盘读取标记', async () => {
     const api = await getApi();
+    await selectFixturePath(vscode.Uri.joinPath(currentWorkspaceUri(), 'src'));
     const configuration = getPersonalConfiguration('files');
     const original = configuration.inspect<Record<string, unknown>>('exclude')?.workspaceValue;
     const uri = vscode.Uri.joinPath(currentWorkspaceUri(), 'src', 'todo-sample.ts');

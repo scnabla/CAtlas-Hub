@@ -2,7 +2,7 @@
   "name": "catlas-hub-tools",
   "displayName": "CAtlas Hub",
   "description": "增强 VS Code 的项目切换、代码浏览、标签组织和便携开发设置。",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "publisher": "scnabla",
   "license": "MIT",
   "icon": "media/catlas-hub.png",

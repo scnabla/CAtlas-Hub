@@ -58,6 +58,13 @@ export function registerTodo(
     return index.values().flatMap((entry) => entry.matches
       .filter((match) => isMyTodoOwner(match.owner, identities))
       .map((match) => match.text));
+  }, async document => {
+    if (document.isUntitled || !vscode.workspace.getWorkspaceFolder(document.uri)) return;
+    try {
+      await scope.edit([document.uri], 'includeMarkedFile');
+    } catch (error) {
+      void vscode.window.showWarningMessage('标记已写入文档，加入 TODO 索引范围失败。' + String(error));
+    }
   });
   const decorations = new TodoDecorations();
   const view = vscode.window.createTreeView('projectManager.todoView', { treeDataProvider: provider, showCollapseAll: true });
@@ -315,6 +322,7 @@ export function registerTodo(
 
   const editResult = async (node: TodoTreeNode | undefined, edit: () => Promise<boolean>, toggleCheckbox = false): Promise<boolean> => {
     if (node?.kind === 'result' && !await openResult(node)) return false;
+    const document = vscode.window.activeTextEditor?.document;
     let changed: boolean;
     if (node?.kind === 'result' && node.match.source === 'markdownTask') {
       const editor = vscode.window.activeTextEditor;
@@ -326,8 +334,7 @@ export function registerTodo(
     } else {
       changed = await edit();
     }
-    const document = vscode.window.activeTextEditor?.document;
-    if (changed && document !== undefined) await refreshDocumentNow(document);
+    if (changed && document && !document.isClosed) await refreshDocumentNow(document);
     return changed;
   };
 
@@ -446,8 +453,14 @@ export function registerTodo(
     const uris = collectSelectedUris(primary, selected);
     if (!uris.length) return;
     try {
-      await scope.edit(uris, add);
+      const coveredFiles = await scope.edit(uris, add ? 'add' : 'remove');
       await refreshLoop;
+      const active = () => !disposed && provider.scope === 'workspace' && getTodoSettings().enabled;
+      for (const uri of coveredFiles) {
+        if (!active()) break;
+        await scanner.scanUri(uri, undefined, active);
+      }
+      if (coveredFiles.length && active()) updateView();
       if (!add && uris.some(uri => scope.isConfigured(uri) && scope.includes(uri))) {
         void vscode.window.showInformationMessage('所选路径仍由上级文件夹纳入 TODO 索引。');
       }
