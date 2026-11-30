@@ -505,13 +505,14 @@ suite('已安装 VSIX', () => {
   test('INT-253 文件夹、单文件和同类型文件屏蔽均不影响 TODO 索引', async () => {
     const api = await vscode.extensions.getExtension<ProjectButlerApi>(EXTENSION_ID)!.activate();
     const root = vscode.workspace.workspaceFolders![0]!.uri;
-    const name = '.todo-hidden-' + Date.now();
+    const name = 'todo-watch';
+    const suffix = String(Date.now());
     const directory = vscode.Uri.joinPath(root, name);
     const nested = vscode.Uri.joinPath(directory, 'build', 'nested');
-    const file = vscode.Uri.joinPath(nested, 'driver.c');
-    const extra = vscode.Uri.joinPath(nested, 'second.c');
+    const file = vscode.Uri.joinPath(nested, 'driver-' + suffix + '.c');
+    const extra = vscode.Uri.joinPath(nested, 'second-' + suffix + '.c');
     const settings = [
-      { section: 'files', key: 'exclude', patterns: [name, name + '/build/nested/driver.c'] },
+      { section: 'files', key: 'exclude', patterns: [name, vscode.workspace.asRelativePath(file, false)] },
       { section: 'search', key: 'exclude', patterns: [name + '/**', '**/*.c'] },
       { section: 'files', key: 'watcherExclude', patterns: [name + '/**'] },
     ].map(entry => ({ ...entry, config: vscode.workspace.getConfiguration(entry.section, root),
@@ -526,7 +527,6 @@ suite('已安装 VSIX', () => {
       api.todo.provider.scope = 'workspace';
       await todo.update('showProjectMarkers', true, vscode.ConfigurationTarget.Workspace);
       await api.todo.waitForIdleForIntegrationTest();
-      await vscode.workspace.fs.createDirectory(nested);
       assert.equal((await vscode.workspace.fs.stat(nested)).type, vscode.FileType.Directory);
       await vscode.workspace.fs.writeFile(file, Buffer.from('int driver;'));
       await vscode.commands.executeCommand('projectManager.todo.addToIndexScope', directory);
@@ -537,9 +537,9 @@ suite('已安装 VSIX', () => {
       assert.equal((await api.exclusions.excludeFileTypes([file])).typeCount, 1);
       assert.equal(vscode.workspace.getConfiguration('files', root).get<Record<string, boolean>>('watcherExclude')?.[name + '/**'], undefined);
       assert.deepEqual(vscode.workspace.getConfiguration('files', root).get('watcherExclude'), watchBefore);
-      for (let i = 0; i < 40 && matches(file)[0] !== 'disk'; i++) {
-        await fs.writeFile(file.fsPath, '// TODO: disk');
-        await new Promise(resolve => setTimeout(resolve, 200));
+      await fs.writeFile(file.fsPath, '// TODO: disk');
+      for (let i = 0; i < 100 && matches(file)[0] !== 'disk'; i++) {
+        await new Promise(resolve => setTimeout(resolve, 80));
       }
       assert.deepEqual(matches(file), ['disk']);
       await fs.writeFile(file.fsPath, '// TODO: external edit');
@@ -582,7 +582,8 @@ suite('已安装 VSIX', () => {
       await todo.update('showProjectMarkers', show, vscode.ConfigurationTarget.Workspace);
       for (const rule of settings) await rule.config.update(rule.key, rule.original, vscode.ConfigurationTarget.Workspace);
       await vscode.commands.executeCommand('projectManager.todo.removeFromIndexScope', directory);
-      await vscode.workspace.fs.delete(directory, { recursive: true });
+      await fs.rm(file.fsPath, { force: true });
+      await fs.rm(extra.fsPath, { force: true });
     }
   });
 
