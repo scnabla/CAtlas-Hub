@@ -96,6 +96,7 @@ suite('构建、错误隔离、安全与性能', () => {
       'projectmanager.renameprojectalias',
       'projectmanager.removeprojectfromcatalog',
       'projectmanager.todo.removemark',
+      'projectmanager.todo.removefromindexscope',
     ]);
     const unsafeCommands = commands.filter((command) => /delete|remove|rename|movefile/.test(command)
       && !allowedScopedMutationCommands.has(command));

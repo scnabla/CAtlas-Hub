@@ -91,11 +91,13 @@ suite('代码 TODO 聚合、导航与快速标记', () => {
       await membership.reload();
       assert.match(badges.provideFileDecoration(folder)?.tooltip ?? '', /BUG、FIXME、TODO/);
       await command('removeFromIndexScope', scripts);
+      assert.equal(Buffer.from(await vscode.workspace.fs.readFile(existing)).toString(), '// BUG: existing\n');
       assert.equal(tags(existing), undefined);
       assert.deepEqual(tags(script), ['TODO', 'FIXME']);
       await write(config, JSON.stringify({ folders: [], files: [name + '/outside.c'] }));
       await waitUntil(() => !!tags(outside) && !tags(script), '外部修改范围后未更新结果');
       await command('removeFromIndexScope', outside);
+      assert.equal(Buffer.from(await vscode.workspace.fs.readFile(outside)).toString(), '// TODO: outside\n');
       assert.equal(tags(outside), undefined);
       await write(outside, '// FIXME: excluded\n');
       await todo.refresh();
